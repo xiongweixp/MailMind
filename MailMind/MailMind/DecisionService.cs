@@ -124,7 +124,9 @@ public sealed class DecisionService
         return json.RootElement.GetProperty("data").EnumerateArray()
             .Where(m => m.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String
                 ? mode.GetString() is "chat" or "completion"
-                : m.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() is "llm" or "vlm")
+                : m.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
+                    ? type.GetString() is "llm" or "vlm"
+                    : true)
             .Select(m => new AiModel(m.GetProperty("id").GetString() ?? "", "llm"))
             .Where(m => m.Id.Length > 0).ToList();
     }
@@ -135,10 +137,12 @@ public sealed class DecisionService
         using var response = await Client.SendAsync(request, token);
         await EnsureSuccessAsync(response, token);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
-        return json.RootElement.GetProperty("data").EnumerateArray()
+        var root = json.RootElement;
+        var models = root.TryGetProperty("data", out var data) ? data : root.GetProperty("models");
+        return models.EnumerateArray()
             .Where(m => (m.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() == "evaluation") ||
                         (m.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "decision"))
-            .Select(m => new AiModel(m.GetProperty("id").GetString() ?? "", "decision"))
+            .Select(m => new AiModel(m.TryGetProperty("id", out var id) ? id.GetString() ?? "" : m.TryGetProperty("name", out var name) ? name.GetString() ?? "" : "", "decision"))
             .Where(m => m.Id.Length > 0).ToList();
     }
     public async Task TestChatAsync(string address, string model, string accessKey = "", CancellationToken token = default)
