@@ -22,6 +22,7 @@ public sealed class SystemPreviewHost : IDisposable
     private IntPtr owner;
     private IPreviewHandler? handler;
     private object? handlerObject;
+    private IStream? previewStream;
     private PreviewSite? site;
     private bool disposed;
     private static readonly string[] Blocked = { ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".scr", ".cpl", ".msi", ".jar", ".com", ".hta" };
@@ -69,22 +70,22 @@ public sealed class SystemPreviewHost : IDisposable
                     site = new PreviewSite(parent);
                     objectWithSite.SetSite(site);
                 }
-                if (handlerObject is IInitializeWithFile fileInitializer) fileInitializer.Initialize(file, 0);
-                else if (handlerObject is IInitializeWithStream streamInitializer)
+                if (handlerObject is IInitializeWithStream streamInitializer)
                 {
                     Marshal.ThrowExceptionForHR(SHCreateStreamOnFileEx(file, 0, 0, false, null, out var stream));
-                    try { streamInitializer.Initialize(stream, 0); }
-                    finally { Marshal.ReleaseComObject(stream); }
+                    previewStream = stream;
+                    streamInitializer.Initialize(stream, 0);
                 }
+                else if (handlerObject is IInitializeWithFile fileInitializer) fileInitializer.Initialize(file, 0);
                 else throw new InvalidOperationException(Strings.Get("More_540b07df5820"));
                 handler = (IPreviewHandler)handlerObject;
                 // An owned popup avoids WinUI's compositor covering native child windows.
                 owner = parent;
-                child = CreateWindowEx(0x00000080, "STATIC", "", 0x80000000 | 0x10000000 | 0x04000000 | 0x02000000 | 0x00000100, -32000, -32000, Math.Max(width, 1), Math.Max(height, 1), parent, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                var position = ScreenPosition(x, y);
+                child = CreateWindowEx(0x00000080, "STATIC", "", 0x80000000 | 0x10000000 | 0x04000000 | 0x02000000 | 0x00000100, position.x, position.y, Math.Max(width, 1), Math.Max(height, 1), parent, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                 if (child == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
                 var rect = new RECT { right = Math.Max(width, 1), bottom = Math.Max(height, 1) };
                 handler.SetWindow(child, ref rect); handler.DoPreview();
-                var position = ScreenPosition(x, y);
                 SetWindowPos(child, IntPtr.Zero, position.x, position.y, 0, 0, 0x0001 | 0x0040 | 0x0010);
                 completion.TrySetResult();
             }
@@ -102,6 +103,14 @@ public sealed class SystemPreviewHost : IDisposable
     }
     private static Guid? FindHandler(string extension)
     {
+        const string previewHandler = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
+        uint length = 0;
+        AssocQueryString(0, 16, extension, previewHandler, null, ref length);
+        if (length > 0 && length < 4096)
+        {
+            var value = new System.Text.StringBuilder((int)length);
+            if (AssocQueryString(0, 16, extension, previewHandler, value, ref length) == 0 && Guid.TryParse(value.ToString(), out var associated)) return associated;
+        }
         const string key = @"\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}";
         using var ext = Registry.ClassesRoot.OpenSubKey(extension);
         var progId = ext?.GetValue(null) as string;
@@ -137,6 +146,7 @@ public sealed class SystemPreviewHost : IDisposable
         if (handler != null) { try { handler.Unload(); } catch (COMException) { } handler = null; }
         if (handlerObject is IObjectWithSite objectWithSite) { try { objectWithSite.SetSite(null); } catch (COMException) { } }
         if (handlerObject != null) { Marshal.ReleaseComObject(handlerObject); handlerObject = null; }
+        if (previewStream != null) { Marshal.ReleaseComObject(previewStream); previewStream = null; }
         site = null;
         if (child != IntPtr.Zero) { DestroyWindow(child); child = IntPtr.Zero; }
     }
@@ -180,4 +190,5 @@ public sealed class SystemPreviewHost : IDisposable
     [DllImport("user32.dll")] private static extern bool MoveWindow(IntPtr hwnd, int x, int y, int width, int height, bool repaint);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, PreserveSig = true)] private static extern int SHCreateStreamOnFileEx(string file, uint mode, uint attributes, bool create, IStream? template, out IStream stream);
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, PreserveSig = true)] private static extern int AssocQueryString(uint flags, uint str, string association, string extra, System.Text.StringBuilder? output, ref uint length);
 }
