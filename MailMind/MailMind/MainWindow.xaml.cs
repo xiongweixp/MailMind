@@ -1607,6 +1607,7 @@ public sealed partial class MainWindow : Window
     private async Task<string> ExecuteAgentToolAsync(string name, JsonElement args, System.Threading.CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        if (name == "calculate_date") return DateTool.Calculate(args);
         if (name == "read_file" || name == "add_attachment")
         {
             var file = await ResolveAgentFileAsync(args, token);
