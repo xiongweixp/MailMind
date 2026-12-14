@@ -37,13 +37,46 @@ CREATE TABLE IF NOT EXISTS attachments (account TEXT NOT NULL, folder TEXT NOT N
         if (!hasCc) { migration.CommandText = "ALTER TABLE messages ADD COLUMN cc TEXT"; migration.ExecuteNonQuery(); }
         migration.CommandText = "CREATE TABLE IF NOT EXISTS attachment_flags (account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL, has_attachments INTEGER NOT NULL, PRIMARY KEY(account,folder,validity,uid))"; migration.ExecuteNonQuery();
         migration.CommandText = "INSERT OR IGNORE INTO attachment_flags SELECT s.account,s.folder,s.validity,s.uid,EXISTS(SELECT 1 FROM attachments a WHERE a.account=s.account AND a.folder=s.folder AND a.validity=s.validity AND a.uid=s.uid) FROM attachment_sets s"; migration.ExecuteNonQuery();
+        migration.CommandText = @"CREATE TABLE IF NOT EXISTS embedding_index (account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL, fingerprint TEXT NOT NULL, configuration TEXT NOT NULL, complete_body INTEGER NOT NULL, PRIMARY KEY(account,folder,validity,uid));
+CREATE TABLE IF NOT EXISTS embedding_chunks (account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL, chunk INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(account,folder,validity,uid,chunk));
+DELETE FROM embedding_index WHERE NOT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.account=m.account AND f.path=m.folder AND f.validity=m.validity WHERE m.account=embedding_index.account AND m.folder=embedding_index.folder AND m.validity=embedding_index.validity AND m.uid=embedding_index.uid);
+DELETE FROM embedding_chunks WHERE NOT EXISTS (SELECT 1 FROM embedding_index i WHERE i.account=embedding_chunks.account AND i.folder=embedding_chunks.folder AND i.validity=embedding_chunks.validity AND i.uid=embedding_chunks.uid);"; migration.ExecuteNonQuery();
     }
     private SqliteConnection Open() { var db = new SqliteConnection(connectionString); db.Open(); return db; }
+    public (string? Body, string? Html)? CachedIndexContent(MailItem item)
+    {
+        using var db = Open(); using var c = db.CreateCommand(); Key(c, item.Account, item.Folder, item.Validity, item.Uid);
+        c.CommandText = "SELECT body,html_body FROM messages WHERE account=$a AND folder=$f AND validity=$v AND uid=$u";
+        using var r = c.ExecuteReader();
+        return r.Read() ? (r.IsDBNull(0) ? null : r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)) : null;
+    }
+    public List<float[]>? IndexVectors(MailItem item, string fingerprint, string configuration)
+    {
+        using var db = Open(); using var c = db.CreateCommand(); Key(c, item.Account, item.Folder, item.Validity, item.Uid);
+        c.Parameters.AddWithValue("$hash", fingerprint); c.Parameters.AddWithValue("$config", configuration);
+        c.CommandText = "SELECT vector FROM embedding_chunks WHERE account=$a AND folder=$f AND validity=$v AND uid=$u AND EXISTS (SELECT 1 FROM embedding_index i WHERE i.account=$a AND i.folder=$f AND i.validity=$v AND i.uid=$u AND i.fingerprint=$hash AND i.configuration=$config) ORDER BY chunk";
+        using var r = c.ExecuteReader(); var result = new List<float[]>();
+        while (r.Read()) { var bytes = (byte[])r[0]; if (bytes.Length == 0 || bytes.Length % sizeof(float) != 0) return null; var vector = new float[bytes.Length / sizeof(float)]; Buffer.BlockCopy(bytes, 0, vector, 0, bytes.Length); result.Add(vector); }
+        return result.Count == 0 ? null : result;
+    }
+    public bool PutIndexVectors(MailItem item, string? body, string? html, string fingerprint, string configuration, IReadOnlyList<float[]> vectors)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(); using var c = db.CreateCommand(); c.Transaction = tx; Key(c, item.Account, item.Folder, item.Validity, item.Uid);
+        c.Parameters.AddWithValue("$sender", item.Sender); c.Parameters.AddWithValue("$subject", item.Subject); c.Parameters.AddWithValue("$preview", item.Preview); c.Parameters.AddWithValue("$body", (object?)body ?? DBNull.Value); c.Parameters.AddWithValue("$html", (object?)html ?? DBNull.Value);
+        c.CommandText = "SELECT 1 FROM messages m JOIN folders f ON f.account=m.account AND f.path=m.folder AND f.validity=m.validity WHERE m.account=$a AND m.folder=$f AND m.validity=$v AND m.uid=$u AND m.sender=$sender AND m.subject=$subject AND m.preview=$preview AND m.body IS $body AND m.html_body IS $html";
+        if (c.ExecuteScalar() == null) return false;
+        c.CommandText = "DELETE FROM embedding_chunks WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM embedding_index WHERE account=$a AND folder=$f AND validity=$v AND uid=$u"; c.ExecuteNonQuery();
+        c.Parameters.AddWithValue("$hash", fingerprint); c.Parameters.AddWithValue("$config", configuration); c.Parameters.AddWithValue("$complete", body != null || html != null ? 1 : 0);
+        c.CommandText = "INSERT INTO embedding_index VALUES($a,$f,$v,$u,$hash,$config,$complete)"; c.ExecuteNonQuery();
+        c.CommandText = "INSERT INTO embedding_chunks VALUES($a,$f,$v,$u,$chunk,$vector)"; var chunk = c.Parameters.Add("$chunk", SqliteType.Integer); var vectorParameter = c.Parameters.Add("$vector", SqliteType.Blob);
+        for (int i = 0; i < vectors.Count; i++) { var bytes = new byte[vectors[i].Length * sizeof(float)]; Buffer.BlockCopy(vectors[i], 0, bytes, 0, bytes.Length); chunk.Value = i; vectorParameter.Value = bytes; c.ExecuteNonQuery(); }
+        tx.Commit(); return true;
+    }
     public void RemoveAccount(string account)
     {
         using var db = Open(); using var tx = db.BeginTransaction();
         using var cmd = db.CreateCommand(); cmd.Transaction = tx;
-        cmd.CommandText = "DELETE FROM folders WHERE account=$a COLLATE NOCASE; DELETE FROM messages WHERE account=$a COLLATE NOCASE; DELETE FROM classifications WHERE account=$a COLLATE NOCASE; DELETE FROM attachments WHERE account=$a COLLATE NOCASE; DELETE FROM attachment_sets WHERE account=$a COLLATE NOCASE; DELETE FROM attachment_flags WHERE account=$a COLLATE NOCASE";
+        cmd.CommandText = "DELETE FROM folders WHERE account=$a COLLATE NOCASE; DELETE FROM messages WHERE account=$a COLLATE NOCASE; DELETE FROM classifications WHERE account=$a COLLATE NOCASE; DELETE FROM attachments WHERE account=$a COLLATE NOCASE; DELETE FROM attachment_sets WHERE account=$a COLLATE NOCASE; DELETE FROM attachment_flags WHERE account=$a COLLATE NOCASE; DELETE FROM embedding_index WHERE account=$a COLLATE NOCASE; DELETE FROM embedding_chunks WHERE account=$a COLLATE NOCASE";
         cmd.Parameters.AddWithValue("$a", account); cmd.ExecuteNonQuery(); tx.Commit();
     }
     public string? Classification(MailItem item, string fingerprint) { using var db=Open(); using var c=db.CreateCommand(); c.CommandText="SELECT label FROM classifications WHERE account=$a AND folder=$f AND validity=$v AND uid=$u AND fingerprint=$fingerprint"; Key(c,item.Account,item.Folder,item.Validity,item.Uid); c.Parameters.AddWithValue("$fingerprint",fingerprint); return c.ExecuteScalar() as string; }
@@ -83,7 +116,7 @@ ORDER BY m.date DESC,m.folder,m.uid DESC LIMIT $limit OFFSET $offset";
     }
     public void SetValidity(string account,string folder,uint validity)
     {
-        using var db=Open(); using var tx=db.BeginTransaction(); using var c=db.CreateCommand(); c.Transaction=tx; c.CommandText="DELETE FROM messages WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM attachments WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM attachment_sets WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM attachment_flags WHERE account=$a AND folder=$f AND validity<>$v; UPDATE folders SET validity=$v WHERE account=$a AND path=$f"; c.Parameters.AddWithValue("$a",account); c.Parameters.AddWithValue("$f",folder); c.Parameters.AddWithValue("$v",validity); c.ExecuteNonQuery(); tx.Commit();
+        using var db=Open(); using var tx=db.BeginTransaction(); using var c=db.CreateCommand(); c.Transaction=tx; c.CommandText="DELETE FROM messages WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM attachments WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM attachment_sets WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM attachment_flags WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM embedding_index WHERE account=$a AND folder=$f AND validity<>$v; DELETE FROM embedding_chunks WHERE account=$a AND folder=$f AND validity<>$v; UPDATE folders SET validity=$v WHERE account=$a AND path=$f"; c.Parameters.AddWithValue("$a",account); c.Parameters.AddWithValue("$f",folder); c.Parameters.AddWithValue("$v",validity); c.ExecuteNonQuery(); tx.Commit();
     }
     public uint Validity(string account,string folder) { using var db=Open(); using var c=db.CreateCommand(); c.CommandText="SELECT validity FROM folders WHERE account=$a AND path=$f"; c.Parameters.AddWithValue("$a",account); c.Parameters.AddWithValue("$f",folder); return Convert.ToUInt32(c.ExecuteScalar() ?? 0); }
     public void RemoveMissing(string account, string folder, uint validity, IReadOnlyCollection<uint> uids)
@@ -94,7 +127,7 @@ ORDER BY m.date DESC,m.folder,m.uid DESC LIMIT $limit OFFSET $offset";
         c.CommandText = "INSERT INTO sync_uids VALUES ($uid)"; var parameter = c.Parameters.Add("$uid", SqliteType.Integer);
         foreach (var uid in uids) { parameter.Value = uid; c.ExecuteNonQuery(); }
         c.Parameters.Clear(); c.Parameters.AddWithValue("$a", account); c.Parameters.AddWithValue("$f", folder); c.Parameters.AddWithValue("$v", validity);
-        foreach (var table in new[] { "messages", "attachments", "attachment_sets", "attachment_flags", "classifications" })
+        foreach (var table in new[] { "messages", "attachments", "attachment_sets", "attachment_flags", "classifications", "embedding_index", "embedding_chunks" })
         {
             c.CommandText = $"DELETE FROM {table} WHERE account=$a AND folder=$f AND (validity<>$v OR uid NOT IN (SELECT uid FROM sync_uids))";
             c.ExecuteNonQuery();
@@ -150,7 +183,7 @@ WHERE m.account=$a AND m.folder=$f AND m.validity=$v AND (m.html_version>=2 OR m
     public void Remove(MailItem item)
     {
         using var db=Open(); using var c=db.CreateCommand(); Key(c,item.Account,item.Folder,item.Validity,item.Uid);
-        c.CommandText="DELETE FROM messages WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM classifications WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM attachments WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM attachment_sets WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM attachment_flags WHERE account=$a AND folder=$f AND validity=$v AND uid=$u";
+        c.CommandText="DELETE FROM messages WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM classifications WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM attachments WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM attachment_sets WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM attachment_flags WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM embedding_index WHERE account=$a AND folder=$f AND validity=$v AND uid=$u; DELETE FROM embedding_chunks WHERE account=$a AND folder=$f AND validity=$v AND uid=$u";
         c.ExecuteNonQuery();
     }
     public List<MailAttachment>? Attachments(MailItem item)

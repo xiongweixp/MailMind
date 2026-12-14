@@ -13,7 +13,7 @@ using Windows.Security.Credentials;
 
 namespace MailMind;
 
-public record AiSettings(string Engine = "LM Studio", int Port = 1234, string Model = "", bool Enabled = false, string Profile = "", string ChatModel = "", string AssistantName = "", string ChatEngine = "", string ChatBaseUrl = "", bool AllowRemoteChat = false, string Soul = "", string DecisionBaseUrl = "", bool AllowRemoteDecision = false, [property: JsonIgnore] string DecisionAccessKey = "", [property: JsonIgnore] string ChatAccessKey = "", bool SoulInitialized = false, bool ProfileInitialized = false, int ChatPort = 0);
+public record AiSettings(string Engine = "LM Studio", int Port = 1234, string Model = "", bool Enabled = false, string Profile = "", string ChatModel = "", string AssistantName = "", string ChatEngine = "", string ChatBaseUrl = "", bool AllowRemoteChat = false, string Soul = "", string DecisionBaseUrl = "", bool AllowRemoteDecision = false, [property: JsonIgnore] string DecisionAccessKey = "", [property: JsonIgnore] string ChatAccessKey = "", bool SoulInitialized = false, bool ProfileInitialized = false, int ChatPort = 0, string EmbeddingBaseUrl = "", string EmbeddingModel = "", bool AllowRemoteEmbedding = false, [property: JsonIgnore] string EmbeddingAccessKey = "");
 public record AiModel(string Id, string Type);
 
 public sealed class DecisionService
@@ -58,7 +58,7 @@ public sealed class DecisionService
             settings = settings with { Soul = string.IsNullOrWhiteSpace(settings.Soul) ? ReadDefaultTemplate("Soul") : settings.Soul, SoulInitialized = true };
         if (!settings.ProfileInitialized)
             settings = settings with { Profile = string.IsNullOrWhiteSpace(settings.Profile) ? ReadDefaultTemplate("User") : settings.Profile, ProfileInitialized = true };
-        Settings = settings with { DecisionAccessKey = GetAccessKey("decision", settings.DecisionBaseUrl), ChatAccessKey = GetAccessKey("chat", settings.ChatBaseUrl) };
+        Settings = settings with { DecisionAccessKey = GetAccessKey("decision", settings.DecisionBaseUrl), ChatAccessKey = GetAccessKey("chat", settings.ChatBaseUrl), EmbeddingAccessKey = GetAccessKey("embedding", settings.EmbeddingBaseUrl) };
     }
     public void Save(AiSettings settings)
     {
@@ -66,6 +66,7 @@ public sealed class DecisionService
         Directory.CreateDirectory(Path.GetDirectoryName(PathName)!);
         if (settings.Engine == "自定义服务") SaveAccessKey("decision", settings.DecisionBaseUrl, settings.DecisionAccessKey);
         if (settings.ChatEngine == "自定义服务") SaveAccessKey("chat", settings.ChatBaseUrl, settings.ChatAccessKey);
+        SaveAccessKey("embedding", settings.EmbeddingBaseUrl, settings.EmbeddingAccessKey);
         File.WriteAllText(PathName, JsonSerializer.Serialize(settings)); Settings = settings;
     }
     public static void SetAuthorization(HttpRequestMessage request, string key)
@@ -112,6 +113,32 @@ public sealed class DecisionService
         _ => $"http://127.0.0.1:{settings.Port}/v1"
     };
     public static bool IsLocalAddress(string address) => Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.IsLoopback;
+    public async Task<List<AiModel>> ListEmbeddingModelsAsync(string engine, string address, string key, int port, CancellationToken token = default)
+    {
+        string url = engine == "自定义服务" ? address.TrimEnd('/') + "/models" : $"http://127.0.0.1:{port}" + (engine == "LM Studio" ? "/api/v1/models" : "/v1/models");
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (engine == "自定义服务") SetAuthorization(request, key);
+        using var response = await Client.SendAsync(request, token);
+        await EnsureSuccessAsync(response, token);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        return json.RootElement.GetProperty(engine == "LM Studio" ? "models" : "data").EnumerateArray()
+            .Select(m => new AiModel(m.GetProperty(engine == "LM Studio" ? "key" : "id").GetString() ?? "", m.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString() ?? "" : ""))
+            .Where(m => m.Id.Length > 0).ToList();
+    }
+    public async Task<float[]> EmbedAsync(AiSettings settings, string input, CancellationToken token = default)
+    {
+        string address = settings.EmbeddingBaseUrl.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https")) throw new InvalidOperationException("请输入有效的文本嵌入服务地址。");
+        if (string.IsNullOrWhiteSpace(settings.EmbeddingModel)) throw new InvalidOperationException("请先配置文本嵌入模型。");
+        using var request = new HttpRequestMessage(HttpMethod.Post, address + "/embeddings") { Content = JsonContent.Create(new { model = settings.EmbeddingModel, input }) };
+        SetAuthorization(request, settings.EmbeddingAccessKey);
+        using var response = await Client.SendAsync(request, token);
+        await EnsureSuccessAsync(response, token);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        var vector = json.RootElement.GetProperty("data")[0].GetProperty("embedding").EnumerateArray().Select(value => value.GetSingle()).ToArray();
+        if (vector.Length == 0 || vector.Any(value => !float.IsFinite(value)) || vector.All(value => value == 0)) throw new InvalidDataException("文本嵌入服务返回了无效向量。");
+        return vector;
+    }
     public async Task<List<AiModel>> ListChatModelsAsync(string engine, string address, string accessKey = "", CancellationToken token = default, int port = 0)
     {
         if (engine == "LM Studio") return await ListModelsAsync(engine, port > 0 ? port : 1234, token);
@@ -168,7 +195,7 @@ public sealed class DecisionService
         {
             if (content.Contains("input", StringComparison.OrdinalIgnoreCase) && content.Contains("too large to process", StringComparison.OrdinalIgnoreCase))
                 throw new InputTooLargeException();
-            throw new HttpRequestException(string.Format(Strings.Get("Fmt_1b6657f3e74c"), (int)response.StatusCode, content));
+            throw new HttpRequestException(string.Format(Strings.Get("Fmt_1b6657f3e74c"), (int)response.StatusCode, content), null, response.StatusCode);
         }
         using var json = JsonDocument.Parse(content);
         return json.RootElement.GetProperty("answers").GetProperty("result").GetProperty("choice").GetString() ?? "";
@@ -186,6 +213,13 @@ public sealed class DecisionService
             int middle = body.Length / 2;
             if (char.IsLowSurrogate(body[middle]) && char.IsHighSurrogate(body[middle - 1])) middle--;
             if (middle == 0) throw new HttpRequestException(Strings.Get("More_c866fc93cafc"));
+            return await MatchesAsync(settings, item, body[..middle], query, cancellationToken)
+                || await MatchesAsync(settings, item, body[middle..], query, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.BadGateway && body.Length > 240)
+        {
+            int middle = body.Length / 2;
+            if (char.IsLowSurrogate(body[middle]) && char.IsHighSurrogate(body[middle - 1])) middle--;
             return await MatchesAsync(settings, item, body[..middle], query, cancellationToken)
                 || await MatchesAsync(settings, item, body[middle..], query, cancellationToken);
         }

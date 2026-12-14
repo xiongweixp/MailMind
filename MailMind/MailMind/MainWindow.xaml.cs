@@ -126,6 +126,77 @@ public sealed partial class MainWindow : Window
     private readonly System.Collections.Generic.HashSet<Task> classificationTasks = new();
     private readonly System.Threading.CancellationTokenSource windowLifetime = new();
     private System.Threading.CancellationTokenSource? searchCancellation;
+    private System.Threading.CancellationTokenSource? indexCancellation;
+    private ProgressRing? indexSpinner;
+    private Button? fullSearchButton;
+    private TextBlock? indexStatus;
+    private string indexMessage = "索引尚未开始";
+    private bool indexing;
+    private bool indexRefreshPending;
+    private readonly System.Collections.Generic.HashSet<string> searchedMail = new();
+    private string searchedQuery = "";
+    private string searchedFolder = "";
+    private string searchedAccount = "";
+    private static string IndexConfiguration(AiSettings settings) => settings.EmbeddingBaseUrl.Trim().TrimEnd('/') + "\n" + settings.EmbeddingModel + "\nchunks-v1";
+    private static string IndexFingerprint(MailItem item, string? body, string? html) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { item.Sender, item.Subject, item.Preview, body, html }))));
+    private void SetIndexStatus(string message, bool active)
+    {
+        indexMessage = message; indexing = active;
+        if (indexStatus != null) indexStatus.Text = message;
+        if (indexSpinner != null) { indexSpinner.IsActive = active; indexSpinner.Visibility = active ? Visibility.Visible : Visibility.Collapsed; }
+    }
+    private async void StartIndexing()
+    {
+        indexRefreshPending = false;
+        indexCancellation?.Cancel();
+        var settings = decision.Settings;
+        if (mail.Account == null || string.IsNullOrWhiteSpace(settings.EmbeddingModel)) { indexCancellation = null; SetIndexStatus("未配置嵌入模型或邮箱", false); return; }
+        var cancel = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(windowLifetime.Token); indexCancellation = cancel;
+        var items = mail.CachedSearchItems(folder); string configuration = IndexConfiguration(settings);
+        int done = 0, skipped = 0;
+        try
+        {
+            SetIndexStatus($"正在建立索引 0/{items.Count}", true);
+            foreach (var item in items)
+            {
+                cancel.Token.ThrowIfCancellationRequested();
+                var content = mail.CachedIndexContent(item);
+                if (content == null || (content.Value.Body == null && content.Value.Html == null)) { skipped++; done++; continue; }
+                var (body, html) = content.Value;
+                string fingerprint = IndexFingerprint(item, body, html);
+                if (mail.IndexVectors(item, fingerprint, configuration) == null)
+                {
+                    string text = body ?? HtmlTextExtractor.Extract(html!);
+                    var vectors = new System.Collections.Generic.List<float[]>();
+                    const int size = 1400, overlap = 140;
+                    for (int start = 0; ;)
+                    {
+                        int end = Math.Min(start + size, text.Length);
+                        if (end < text.Length && end > start && char.IsHighSurrogate(text[end - 1]) && char.IsLowSurrogate(text[end])) end--;
+                        string input = $"{item.Sender}\n{item.Subject}\n{item.Preview}\n{text[start..end]}";
+                        vectors.Add(await decision.EmbedAsync(settings, input, cancel.Token));
+                        if (end == text.Length) break;
+                        start = Math.Max(start + 1, end - overlap);
+                        if (start > 0 && char.IsLowSurrogate(text[start]) && char.IsHighSurrogate(text[start - 1])) start--;
+                    }
+                    cancel.Token.ThrowIfCancellationRequested();
+                    if (!mail.PutIndexVectors(item, body, html, fingerprint, configuration, vectors)) skipped++;
+                }
+                done++;
+                if (ReferenceEquals(indexCancellation, cancel)) SetIndexStatus($"正在建立索引 {done}/{items.Count}，正文未覆盖 {skipped}", true);
+            }
+            if (ReferenceEquals(indexCancellation, cancel)) SetIndexStatus($"索引完成 {done - skipped}/{items.Count}，正文未覆盖 {skipped}", false);
+        }
+        catch (OperationCanceledException) { if (ReferenceEquals(indexCancellation, cancel)) SetIndexStatus("索引已取消", false); }
+        catch (Exception ex) { if (ReferenceEquals(indexCancellation, cancel)) SetIndexStatus("索引失败：" + ex.Message, false); }
+        finally
+        {
+            bool restart = ReferenceEquals(indexCancellation, cancel) && indexRefreshPending && !closing;
+            if (ReferenceEquals(indexCancellation, cancel)) indexCancellation = null;
+            cancel.Dispose();
+            if (restart) StartIndexing();
+        }
+    }
     private System.Threading.CancellationTokenSource? agentCancellation;
     private readonly System.Collections.Generic.List<MailItem> aiResults = new();
     private bool aiSearchShowing;
@@ -624,7 +695,11 @@ public sealed partial class MainWindow : Window
                         var scan = ScanInboxAsync(entry.Path);
                         classificationTasks.Add(scan); _ = ForgetClassificationAsync(scan);
                     }
-                    if (!closing && ReferenceEquals(mail.Account, account) && folder == entry.Path) RefreshCachedList();
+                    if (!closing && ReferenceEquals(mail.Account, account) && folder == entry.Path)
+                    {
+                        RefreshCachedList();
+                        if (syncTotal > 0) { if (indexing) indexRefreshPending = true; else StartIndexing(); }
+                    }
                 }
                 catch (OperationCanceledException) when (closing) { break; }
                 catch (Exception ex) { if (!closing && folder == entry.Path) { ListStatus.Text = Strings.Get("Ui_67c7dec77218") + ex.Message; syncStatusDisplayed = false; } }
@@ -725,6 +800,7 @@ public sealed partial class MainWindow : Window
         FolderTitle.Text = Strings.FolderName(folderButtons.TryGetValue(name, out var selectedFolder) ? (string)selectedFolder.Tag : name);
         if (changed) { messages.Clear(); offset = total = 0; lastMailScrollOffset = 0; listScroll?.ChangeView(null, 0, null, true); }
         RefreshCachedList();
+        StartIndexing();
         _ = CheckForNewMailAsync();
         return Task.CompletedTask;
     }
@@ -1190,14 +1266,24 @@ public sealed partial class MainWindow : Window
         AiSearchStatusPanel.Visibility = Visibility.Collapsed;
         ApplySearch();
     }
-    private async Task StartAiSearchAsync()
+    private async Task StartAiSearchAsync(bool fullSearch = false)
     {
+        if (fullSearchButton == null)
+        {
+            fullSearchButton = new Button { Content = "完整搜索", Padding = new Thickness(8, 2, 8, 2), Visibility = Visibility.Collapsed };
+            AiSearchStatusPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetColumn(fullSearchButton, 2); AiSearchStatusPanel.Children.Add(fullSearchButton);
+            fullSearchButton.Click += async (_, _) => await StartAiSearchAsync(true);
+        }
+        fullSearchButton.Visibility = Visibility.Collapsed;
         string query = SearchBox.Text.Trim();
         if (query.Length == 0) { AiSearchStatusPanel.Visibility = Visibility.Visible; AiSearchStopButton.Visibility = Visibility.Collapsed; AiSearchStatus.Text = Strings.Get("Ui_908e1f3f6085"); return; }
         searchCancellation?.Cancel();
         var cancellation = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(windowLifetime.Token);
         searchCancellation = cancellation;
-        aiSearchShowing = true; aiResults.Clear(); dateGroups.Clear();
+        bool resume = fullSearch && aiSearchShowing && searchedQuery == query && searchedFolder == folder && searchedAccount == (mail.Account?.Address ?? "");
+        aiSearchShowing = true;
+        if (!resume) { aiResults.Clear(); dateGroups.Clear(); searchedMail.Clear(); searchedQuery = query; searchedFolder = folder; searchedAccount = mail.Account?.Address ?? ""; }
         UpdateClearSearchVisibility();
         AiSearchStatusPanel.Visibility = Visibility.Visible; AiSearchStopButton.Visibility = Visibility.Visible;
         ListEmptyText.Visibility = Visibility.Collapsed;
@@ -1205,6 +1291,48 @@ public sealed partial class MainWindow : Window
         try
         {
             var items = mail.CachedSearchItems(folder);
+            int totalItems = items.Count, unindexed = 0;
+            if (resume) items = items.Where(item => !searchedMail.Contains(MailKey(item))).ToList();
+            string mode = "逐封搜索";
+            if (!fullSearch && !string.IsNullOrWhiteSpace(settings.EmbeddingModel))
+            {
+                try
+                {
+                    AiSearchStatus.Text = "正在生成搜索向量...";
+                    var queryVector = await decision.EmbedAsync(settings, query, cancellation.Token);
+                    string configuration = IndexConfiguration(settings);
+                    var ranked = new System.Collections.Generic.List<(MailItem Item, double Score, bool Keyword)>();
+                    foreach (var item in items)
+                    {
+                        cancellation.Token.ThrowIfCancellationRequested();
+                        var content = mail.CachedIndexContent(item);
+                        if (content == null) { unindexed++; continue; }
+                        var (body, html) = content.Value;
+                        var vectors = mail.IndexVectors(item, IndexFingerprint(item, body, html), configuration);
+                        bool keyword = (item.Sender + "\n" + item.Subject + "\n" + item.Preview + "\n" + (body ?? (html == null ? "" : HtmlTextExtractor.Extract(html)))).Contains(query, StringComparison.OrdinalIgnoreCase);
+                        if (vectors == null || (body == null && html == null)) unindexed++;
+                        double score = double.NegativeInfinity;
+                        if (vectors != null) foreach (var vector in vectors)
+                        {
+                            if (vector.Length != queryVector.Length) continue;
+                            double dot = 0, a = 0, b = 0;
+                            for (int i = 0; i < vector.Length; i++) { dot += (double)vector[i] * queryVector[i]; a += (double)vector[i] * vector[i]; b += (double)queryVector[i] * queryVector[i]; }
+                            if (a > 0 && b > 0) score = Math.Max(score, dot / Math.Sqrt(a * b));
+                        }
+                        if (keyword || !double.IsNegativeInfinity(score)) ranked.Add((item, score, keyword));
+                    }
+                    if (ranked.Count > 0)
+                    {
+                        var keywordItems = ranked.Where(x => x.Keyword).OrderByDescending(x => x.Score).Take(50).Select(x => x.Item);
+                        var semanticItems = ranked.Where(x => !double.IsNegativeInfinity(x.Score)).OrderByDescending(x => x.Score).Take(50).Select(x => x.Item);
+                        items = keywordItems.Concat(semanticItems).DistinctBy(MailKey).ToList();
+                        mode = $"快速搜索，未索引 {unindexed} 封";
+                    }
+                    else mode = "索引尚未就绪，逐封搜索";
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+                catch (Exception ex) { mode = "嵌入服务不可用，逐封搜索：" + ex.Message; }
+            }
             int completed = 0, failed = 0;
             AiSearchStatus.Text = string.Format(Strings.Get("Fmt_512c06f73ef0"), items.Count);
             foreach (var item in items)
@@ -1231,17 +1359,23 @@ public sealed partial class MainWindow : Window
                         aiResults.Add(item);
                         if (MatchesDateRange(item)) AddToDateGroup(item);
                     }
+                    searchedMail.Add(MailKey(item));
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
                 catch (System.Net.Http.HttpRequestException) { throw; }
                 catch (Exception) { failed++; }
                 completed++;
-                if (ReferenceEquals(searchCancellation, cancellation)) AiSearchStatus.Text = string.Format(Strings.Get("Fmt_d014a09ccbde"), completed, items.Count, aiResults.Count) + (failed > 0 ? string.Format(Strings.Get("Fmt_03ab50ece31b"), failed) : "");
+                if (ReferenceEquals(searchCancellation, cancellation)) AiSearchStatus.Text = $"{mode}：已检查 {completed}/{items.Count}，找到 {aiResults.Count}，失败 {failed}";
             }
-            if (ReferenceEquals(searchCancellation, cancellation)) AiSearchStatus.Text = string.Format(Strings.Get("Fmt_c07cb2f4604c"), completed, items.Count, aiResults.Count) + (failed > 0 ? string.Format(Strings.Get("Fmt_e13d73cd0374"), failed) : "") + Strings.Get("Last_d5ee5d8c0b6c");
+            if (ReferenceEquals(searchCancellation, cancellation))
+            {
+                bool incomplete = searchedMail.Count < totalItems;
+                AiSearchStatus.Text = $"{mode}：已检查 {searchedMail.Count}/{totalItems}，找到 {aiResults.Count}，失败 {failed}" + (incomplete ? "；结果可能不完整。" : "");
+                fullSearchButton.Visibility = incomplete ? Visibility.Visible : Visibility.Collapsed;
+            }
         }
         catch (OperationCanceledException) { if (!closing && ReferenceEquals(searchCancellation, cancellation)) AiSearchStatus.Text = string.Format(Strings.Get("Fmt_459e55897a4a"), aiResults.Count); }
-        catch (Exception ex) { if (!closing && ReferenceEquals(searchCancellation, cancellation)) AiSearchStatus.Text = Strings.Get("Ui_de6d93b1d134") + ex.Message; }
+        catch (Exception ex) { if (!closing && ReferenceEquals(searchCancellation, cancellation)) { AiSearchStatus.Text = Strings.Get("Ui_de6d93b1d134") + ex.Message + "；已保留搜索结果，可继续搜索。"; fullSearchButton.Visibility = Visibility.Visible; } }
         finally { if (!closing && ReferenceEquals(searchCancellation, cancellation)) { searchCancellation = null; AiSearchStopButton.Visibility = Visibility.Collapsed; } cancellation.Dispose(); }
     }
     private void ApplySearch()
@@ -2437,6 +2571,76 @@ public sealed partial class MainWindow : Window
         var chatKey = new PasswordBox { PlaceholderText = "可选 Access Key", Password = ai.ChatAccessKey ?? "" };
         var remoteConsent = new ToggleSwitch { Header = "非本机服务将接收邮件内容", OnContent = "允许", OffContent = "不允许", IsOn = ai.AllowRemoteChat };
         var chatStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var embeddingUrl = new TextBox { Text = ai.EmbeddingBaseUrl ?? "", PlaceholderText = "http://localhost:1234/v1" };
+        var embeddingModel = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        const string noEmbedding = "不使用嵌入模型";
+        embeddingModel.Items.Add(noEmbedding);
+        if (!string.IsNullOrWhiteSpace(ai.EmbeddingModel)) embeddingModel.Items.Add(ai.EmbeddingModel);
+        embeddingModel.SelectedItem = string.IsNullOrWhiteSpace(ai.EmbeddingModel) ? noEmbedding : ai.EmbeddingModel;
+        string EmbeddingModelName() => embeddingModel.SelectedItem is string value && value != noEmbedding ? value : "";
+        var embeddingEngine = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Items = { "LM Studio", "Lemonade Server", "自定义服务" }, SelectedIndex = ai.EmbeddingBaseUrl == "http://127.0.0.1:1234/v1" ? 0 : ai.EmbeddingBaseUrl == "http://127.0.0.1:13305/v1" ? 1 : 2 };
+        var embeddingPort = new TextBox { Text = embeddingEngine.SelectedIndex == 1 ? "13305" : "1234", InputScope = new InputScope { Names = { new InputScopeName { NameValue = InputScopeNameValue.Number } } } };
+        var embeddingKey = new PasswordBox { Password = ai.EmbeddingAccessKey ?? "", PlaceholderText = "可选 Access Key" };
+        var embeddingStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        indexStatus = new TextBlock { Text = indexMessage, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+        indexSpinner = new ProgressRing { Width = 20, Height = 20, IsActive = indexing, Visibility = indexing ? Visibility.Visible : Visibility.Collapsed };
+        var indexProgress = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { indexSpinner, indexStatus } };
+        string EmbeddingAddress() => embeddingEngine.SelectedIndex == 2 ? embeddingUrl.Text.Trim() : $"http://127.0.0.1:{embeddingPort.Text.Trim()}/v1";
+        int embeddingVersion = 0;
+        System.Threading.CancellationTokenSource? embeddingCheck = null;
+        async void ScheduleEmbeddingCheck()
+        {
+            int version = ++embeddingVersion;
+            embeddingCheck?.Cancel();
+            var check = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(windowLifetime.Token);
+            embeddingCheck = check;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(EmbeddingModelName())) { embeddingStatus.Text = "未配置文本嵌入模型，AI 搜索逐封使用决策模型。"; return; }
+                embeddingStatus.Text = "等待服务配置...";
+                await Task.Delay(800, check.Token);
+                embeddingStatus.Text = "正在检测...";
+                var candidate = ai with { EmbeddingBaseUrl = EmbeddingAddress(), EmbeddingModel = EmbeddingModelName(), EmbeddingAccessKey = embeddingEngine.SelectedIndex == 2 ? embeddingKey.Password : "", AllowRemoteEmbedding = true };
+                var vector = await decision.EmbedAsync(candidate, "MailMind test", check.Token);
+                if (!closing && version == embeddingVersion) embeddingStatus.Text = $"检测成功，向量维度：{vector.Length}";
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { if (!closing && version == embeddingVersion) embeddingStatus.Text = "检测失败：" + ex.Message; }
+            finally { if (ReferenceEquals(embeddingCheck, check)) embeddingCheck = null; check.Dispose(); }
+        }
+        int embeddingListVersion = 0;
+        bool updatingEmbeddingModels = false;
+        async void RefreshEmbeddingModels(bool detectAfterRefresh = true)
+        {
+            int version = ++embeddingListVersion;
+            string selected = EmbeddingModelName();
+            try
+            {
+                await Task.Delay(800, windowLifetime.Token);
+                if (version != embeddingListVersion) return;
+                embeddingStatus.Text = "正在获取文本嵌入模型...";
+                int port = int.TryParse(embeddingPort.Text, out int parsed) && parsed > 0 && parsed <= 65535 ? parsed : throw new InvalidOperationException("请输入有效的端口。");
+                var entries = await decision.ListEmbeddingModelsAsync(embeddingEngine.SelectedItem?.ToString() ?? "LM Studio", EmbeddingAddress(), embeddingKey.Password, port, windowLifetime.Token);
+                if (closing || version != embeddingListVersion) return;
+                updatingEmbeddingModels = true;
+                try
+                {
+                    embeddingModel.Items.Clear(); embeddingModel.Items.Add(noEmbedding);
+                    foreach (var entry in entries) if (entry.Type is "" or "embed" or "embedding" or "embeddings" or "text-embedding") embeddingModel.Items.Add(entry.Id);
+                    if (selected.Length > 0 && !embeddingModel.Items.Contains(selected)) embeddingModel.Items.Add(selected);
+                    embeddingModel.SelectedItem = selected.Length > 0 ? selected : noEmbedding;
+                }
+                finally { updatingEmbeddingModels = false; }
+                if (detectAfterRefresh) ScheduleEmbeddingCheck();
+                else embeddingStatus.Text = "";
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { if (!closing && version == embeddingListVersion) embeddingStatus.Text = "获取模型失败：" + ex.Message; }
+        }
+        embeddingUrl.TextChanged += (_, _) => { embeddingKey.Password = ""; RefreshEmbeddingModels(); };
+        embeddingPort.TextChanged += (_, _) => RefreshEmbeddingModels();
+        embeddingModel.SelectionChanged += (_, _) => { if (!updatingEmbeddingModels) ScheduleEmbeddingCheck(); };
+        embeddingKey.PasswordChanged += (_, _) => RefreshEmbeddingModels();
         var testChat = new Button { Content = "检测" };
         testChat.Click += async (_, _) =>
         {
@@ -2569,6 +2773,25 @@ public sealed partial class MainWindow : Window
             fields.Children.Add(service); Grid.SetColumn(selectedModel, 1); fields.Children.Add(selectedModel);
             return FieldRow(label, fields, help);
         }
+        Border ModelSeparator() => (Border)Microsoft.UI.Xaml.Markup.XamlReader.Load("<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' BorderBrush='{ThemeResource DividerBrush}' BorderThickness='0,0,0,1' Margin='0,4'/>");
+        var embeddingFields = new Grid { ColumnSpacing = 10 };
+        embeddingFields.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        embeddingFields.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        embeddingFields.Children.Add(embeddingEngine); Grid.SetColumn(embeddingModel, 1); embeddingFields.Children.Add(embeddingModel);
+        var embeddingRow = FieldRow("文本嵌入模型", embeddingFields,
+            "用于理解搜索内容和邮件的语义，在 AI 搜索时先找出可能相关的邮件，再由决策模型判断。未配置时，AI 搜索会逐封使用决策模型。");
+        var embeddingPortRow = FieldRow("端口", embeddingPort);
+        var embeddingUrlRow = FieldRow("服务地址", embeddingUrl);
+        var embeddingKeyRow = FieldRow("Access Key", embeddingKey);
+        void UpdateEmbeddingRows()
+        {
+            bool custom = embeddingEngine.SelectedIndex == 2;
+            embeddingPortRow.Visibility = custom ? Visibility.Collapsed : Visibility.Visible;
+            embeddingUrlRow.Visibility = embeddingKeyRow.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+        }
+        embeddingEngine.SelectionChanged += (_, _) => { if (embeddingEngine.SelectedIndex != 2) embeddingPort.Text = embeddingEngine.SelectedIndex == 1 ? "13305" : "1234"; UpdateEmbeddingRows(); RefreshEmbeddingModels(); };
+        UpdateEmbeddingRows();
+        RefreshEmbeddingModels(false);
         var decisionRow = ModelRow("决策模型", engine, model,
             "用于判断邮件重要性和 AI 搜索。建议使用支持 System 1 决策接口的本地专用模型，例如 cloudflare_clef-flash；普通聊天模型不能直接替代。\n\n建议上下文长度从 8192 开始；如果服务提供 Physical Batch Size，可先设为 1024。参数在模型服务中设置，实际可用值取决于后端和硬件。");
         var chatRow = ModelRow("生成模型", chatEngine, chatModel,
@@ -2632,7 +2855,7 @@ public sealed partial class MainWindow : Window
         var aiPanel = new StackPanel { Spacing = 16, Children = {
             new TextBlock { Text = Strings.Get("Ui_a9d73061c250"), FontSize = 20, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
             SettingsCard(CardTitle("助手"), FieldRow(Strings.Get("AssistantName"), assistantName)),
-            SettingsCard(CardTitle("模型服务"), decisionRow, decisionPortRow, decisionUrlRow, decisionKeyRow, modelStatus, decisionConsent, enabled, relabel, chatRow, chatPortRow, chatUrlRow, chatKeyRow, chatStatus),
+            SettingsCard(CardTitle("模型服务"), embeddingRow, embeddingPortRow, embeddingUrlRow, embeddingKeyRow, embeddingStatus, indexProgress, ModelSeparator(), decisionRow, decisionPortRow, decisionUrlRow, decisionKeyRow, modelStatus, decisionConsent, enabled, relabel, ModelSeparator(), chatRow, chatPortRow, chatUrlRow, chatKeyRow, chatStatus),
             privacyCard,
             new TextBlock { Text = "人设与档案会注入每次对话。", Opacity = 0.7 }, MarkdownCard("AI 人设 Soul.md", soul), MarkdownCard("用户档案 User.md", profile),
             SettingsCard(CardTitle(Strings.Get("McpConfiguration")), new TextBlock { Text = Strings.Get("McpDescription"), TextWrapping = TextWrapping.Wrap, Opacity = 0.7 }, mcpCode, mcpStatus) } };
@@ -2752,7 +2975,8 @@ public sealed partial class MainWindow : Window
                     if (chatEngine.SelectedIndex == 2 && (!Uri.TryCreate(chatUrl.Text.Trim(), UriKind.Absolute, out var chatUri) || (chatUri.Scheme != "http" && chatUri.Scheme != "https"))) { error.Text = "请输入有效的 HTTP 或 HTTPS 服务地址。"; return; }
                     if (chatEngine.SelectedIndex != 2 && (!int.TryParse(chatPort.Text, out int parsedPort) || parsedPort < 1 || parsedPort > 65535)) { error.Text = "请输入有效的生成模型端口。"; return; }
                     if (engine.SelectedIndex == 2 && (!Uri.TryCreate(decisionUrl.Text.Trim(), UriKind.Absolute, out var decisionUri) || (decisionUri.Scheme != "http" && decisionUri.Scheme != "https"))) { error.Text = "请输入有效的决策服务地址。"; return; }
-                    var settings = new AiSettings(engine.SelectedItem?.ToString() ?? "LM Studio", aiNumber, model.SelectedItem as string ?? "", enabled.IsChecked == true, profile.Text.Trim(), chatModel.SelectedItem as string ?? "", assistantName.Text.Trim(), chatEngine.SelectedItem?.ToString() ?? "LM Studio", chatUrl.Text.Trim(), remoteConsent.IsOn, soul.Text, decisionUrl.Text.Trim(), decisionConsent.IsOn, decisionKey.Password, chatKey.Password, ChatPort: int.TryParse(chatPort.Text, out int savedChatPort) ? savedChatPort : 0);
+                    if (!string.IsNullOrWhiteSpace(EmbeddingModelName()) && (!Uri.TryCreate(EmbeddingAddress(), UriKind.Absolute, out var embeddingUri) || (embeddingUri.Scheme != "http" && embeddingUri.Scheme != "https") || (embeddingEngine.SelectedIndex != 2 && (!int.TryParse(embeddingPort.Text, out int embeddingPortNumber) || embeddingPortNumber < 1 || embeddingPortNumber > 65535)))) { error.Text = "请输入有效的文本嵌入服务地址或端口。"; return; }
+                    var settings = new AiSettings(engine.SelectedItem?.ToString() ?? "LM Studio", aiNumber, model.SelectedItem as string ?? "", enabled.IsChecked == true, profile.Text.Trim(), chatModel.SelectedItem as string ?? "", assistantName.Text.Trim(), chatEngine.SelectedItem?.ToString() ?? "LM Studio", chatUrl.Text.Trim(), remoteConsent.IsOn, soul.Text, decisionUrl.Text.Trim(), decisionConsent.IsOn, decisionKey.Password, chatKey.Password, ChatPort: int.TryParse(chatPort.Text, out int savedChatPort) ? savedChatPort : 0, EmbeddingBaseUrl: EmbeddingAddress(), EmbeddingModel: EmbeddingModelName(), AllowRemoteEmbedding: true, EmbeddingAccessKey: embeddingEngine.SelectedIndex == 2 ? embeddingKey.Password : "");
                     if (settings.Enabled)
                     {
                         error.Text = Strings.Get("Ui_7f7b8e27000f");
@@ -2760,6 +2984,7 @@ public sealed partial class MainWindow : Window
                         if (closing) return;
                     }
                     decision.Save(settings);
+                    StartIndexing();
                     UpdateAgentModelLabel();
                     foreach (var item in messages) _ = ClassifyAsync(item);
                     error.Text = Strings.Get("GeneralSaved"); return;

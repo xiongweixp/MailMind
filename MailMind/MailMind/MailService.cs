@@ -126,6 +126,9 @@ public sealed class MailService
     private static readonly string AccountsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MailMind", "accounts.json");
     private readonly PasswordVault vault = new();
     private readonly MailCache cache = new();
+    public (string? Body, string? Html)? CachedIndexContent(MailItem item) => cache.CachedIndexContent(item);
+    public List<float[]>? IndexVectors(MailItem item, string fingerprint, string configuration) => cache.IndexVectors(item, fingerprint, configuration);
+    public bool PutIndexVectors(MailItem item, string? body, string? html, string fingerprint, string configuration, IReadOnlyList<float[]> vectors) => cache.PutIndexVectors(item, body, html, fingerprint, configuration, vectors);
     private uint validity;
     public bool Offline { get; private set; }
     public string? OfflineReason { get; private set; }
