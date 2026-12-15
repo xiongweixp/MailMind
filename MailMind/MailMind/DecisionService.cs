@@ -132,6 +132,7 @@ public sealed class DecisionService
         if (string.IsNullOrWhiteSpace(settings.EmbeddingModel)) throw new InvalidOperationException("请先配置文本嵌入模型。");
         using var request = new HttpRequestMessage(HttpMethod.Post, address + "/embeddings") { Content = JsonContent.Create(new { model = settings.EmbeddingModel, input }) };
         SetAuthorization(request, settings.EmbeddingAccessKey);
+        using var lease = await ModelRequestQueue.EnterAsync(address, token);
         using var response = await Client.SendAsync(request, token);
         await EnsureSuccessAsync(response, token);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
@@ -176,6 +177,7 @@ public sealed class DecisionService
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, address.TrimEnd('/') + "/chat/completions") { Content = JsonContent.Create(new { model, messages = new[] { new { role = "user", content = "Reply OK." } }, max_tokens = 8 }) };
         SetAuthorization(request, accessKey);
+        using var lease = await ModelRequestQueue.EnterAsync(address, token);
         using var response = await Client.SendAsync(request, token);
         await EnsureSuccessAsync(response, token);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
@@ -189,6 +191,7 @@ public sealed class DecisionService
         string address = custom ? settings.DecisionBaseUrl.TrimEnd('/') + "/systemone" : $"http://127.0.0.1:{settings.Port}/v1/systemone";
         using var request = new HttpRequestMessage(HttpMethod.Post, address) { Content = JsonContent.Create(payload) };
         if (custom) SetAuthorization(request, settings.DecisionAccessKey);
+        using var lease = await ModelRequestQueue.EnterAsync(address, token);
         using var response = await Client.SendAsync(request, token);
         var content = await response.Content.ReadAsStringAsync(token);
         if (!response.IsSuccessStatusCode)

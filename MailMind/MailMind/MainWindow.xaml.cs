@@ -139,6 +139,18 @@ public sealed partial class MainWindow : Window
     private string searchedAccount = "";
     private static string IndexConfiguration(AiSettings settings) => settings.EmbeddingBaseUrl.Trim().TrimEnd('/') + "\n" + settings.EmbeddingModel + "\nchunks-v1";
     private static string IndexFingerprint(MailItem item, string? body, string? html) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { item.Sender, item.Subject, item.Preview, body, html }))));
+    private static double VectorSimilarity(float[] query, System.Collections.Generic.IReadOnlyList<float[]> vectors)
+    {
+        double best = double.NegativeInfinity;
+        foreach (var vector in vectors)
+        {
+            if (vector.Length != query.Length) continue;
+            double dot = 0, a = 0, b = 0;
+            for (int i = 0; i < vector.Length; i++) { dot += (double)vector[i] * query[i]; a += (double)vector[i] * vector[i]; b += (double)query[i] * query[i]; }
+            if (a > 0 && b > 0) best = Math.Max(best, dot / Math.Sqrt(a * b));
+        }
+        return best;
+    }
     private void SetIndexStatus(string message, bool active)
     {
         indexMessage = message; indexing = active;
@@ -1311,14 +1323,7 @@ public sealed partial class MainWindow : Window
                         var vectors = mail.IndexVectors(item, IndexFingerprint(item, body, html), configuration);
                         bool keyword = (item.Sender + "\n" + item.Subject + "\n" + item.Preview + "\n" + (body ?? (html == null ? "" : HtmlTextExtractor.Extract(html)))).Contains(query, StringComparison.OrdinalIgnoreCase);
                         if (vectors == null || (body == null && html == null)) unindexed++;
-                        double score = double.NegativeInfinity;
-                        if (vectors != null) foreach (var vector in vectors)
-                        {
-                            if (vector.Length != queryVector.Length) continue;
-                            double dot = 0, a = 0, b = 0;
-                            for (int i = 0; i < vector.Length; i++) { dot += (double)vector[i] * queryVector[i]; a += (double)vector[i] * vector[i]; b += (double)queryVector[i] * queryVector[i]; }
-                            if (a > 0 && b > 0) score = Math.Max(score, dot / Math.Sqrt(a * b));
-                        }
+                        double score = vectors == null ? double.NegativeInfinity : VectorSimilarity(queryVector, vectors);
                         if (keyword || !double.IsNegativeInfinity(score)) ranked.Add((item, score, keyword));
                     }
                     if (ranked.Count > 0)
@@ -1772,6 +1777,50 @@ public sealed partial class MainWindow : Window
             if (mail.Account == null) throw new InvalidOperationException(Strings.Get("Ui_5ae31f43f796"));
             var folders = mail.CachedFolders();
             return JsonSerializer.Serialize(new { success = true, source = Strings.Get("Ui_682bf9440877"), truncated = folders.Count > 50, folders = System.Linq.Enumerable.Select(System.Linq.Enumerable.Take(folders, 50), f => new { path = f.Path, name = f.Name, selectable = f.Selectable }) }, MailAgent.ReadableJson);
+        }
+        if (name == "semantic_search_mail")
+        {
+            if (!args.TryGetProperty("query", out var queryValue) || queryValue.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(queryValue.GetString())) throw new InvalidOperationException("请提供搜索内容。");
+            string query = queryValue.GetString()!.Trim();
+            if (query.Length > 256) throw new InvalidOperationException("搜索内容不能超过 256 个字符。");
+            string path = "";
+            if (args.TryGetProperty("folder", out var folderValue))
+            {
+                if (folderValue.ValueKind != JsonValueKind.String) throw new InvalidOperationException("文件夹路径必须是字符串。");
+                path = (folderValue.GetString() ?? "").Trim();
+                if (path.Length > 256) throw new InvalidOperationException("文件夹路径不能超过 256 个字符。");
+            }
+            int offset = AgentOffset(args);
+            var account = mail.Account ?? throw new InvalidOperationException("请先选择邮箱。");
+            var settings = decision.Settings;
+            if (string.IsNullOrWhiteSpace(settings.EmbeddingModel)) throw new InvalidOperationException("未配置文本嵌入模型，无法进行语义搜索。");
+            var queryVector = await decision.EmbedAsync(settings, query, token);
+            if (!string.Equals(mail.Account?.Address, account.Address, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("邮箱已切换，请重新搜索。");
+            var items = mail.SearchAgentMessages(path, "", "", "", "", 0, int.MaxValue);
+            string configuration = IndexConfiguration(settings);
+            var ranked = new System.Collections.Generic.List<(MailItem Item, double Score)>();
+            int unindexed = 0;
+            foreach (var item in items)
+            {
+                token.ThrowIfCancellationRequested();
+                var content = mail.CachedIndexContent(item);
+                if (content == null || (content.Value.Body == null && content.Value.Html == null)) { unindexed++; continue; }
+                var (body, html) = content.Value;
+                var vectors = mail.IndexVectors(item, IndexFingerprint(item, body, html), configuration);
+                double score = vectors == null ? double.NegativeInfinity : VectorSimilarity(queryVector, vectors);
+                if (double.IsNegativeInfinity(score)) { unindexed++; continue; }
+                ranked.Add((item, score));
+            }
+            const int pageSize = 8;
+            var ordered = ranked.OrderByDescending(x => x.Score).ThenBy(x => x.Item.Folder, StringComparer.Ordinal).ThenByDescending(x => x.Item.Uid).ToList();
+            var results = new System.Collections.Generic.List<object>();
+            foreach (var entry in ordered.Skip(offset).Take(pageSize))
+            {
+                var item = entry.Item;
+                string id = RegisterAgentMail(item);
+                results.Add(new { id, link = "mailmind:mail/" + id, folder = item.Folder, sender = LimitAgentText(item.Sender, 160), subject = LimitAgentText(item.Subject, 200), date = item.Date, preview = LimitAgentText(item.Preview, 160), unread = item.IsSeen == null ? (bool?)null : !item.IsSeen.Value, score = entry.Score });
+            }
+            return JsonSerializer.Serialize(new { success = true, source = "本地缓存的邮件索引", total_cached = items.Count, indexed_count = ranked.Count, unindexed_count = unindexed, complete = unindexed == 0, messages = results, next_offset = (long)offset + pageSize < ordered.Count ? (int?)(offset + pageSize) : null }, MailAgent.ReadableJson);
         }
         if (name == "search_mail")
         {
